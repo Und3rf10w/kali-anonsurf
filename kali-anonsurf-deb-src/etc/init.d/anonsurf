@@ -80,9 +80,18 @@ NEWNYM_MIN_INTERVAL="${NEWNYM_MIN_INTERVAL:-10}"
 # Chains owned by anonsurf. Nothing outside these chains is modified.
 NAT_CHAIN="ANONSURF_NAT"
 OUT_CHAIN="ANONSURF_OUT"
+FWD_CHAIN="ANONSURF_FWD"
 
-# Destinations you don't want routed through Tor.
+# Destinations you don't want routed through Tor. Override in
+# /etc/default/anonsurf. Every entry is validated on start and must sit inside
+# a private, loopback or link-local range (see ANONSURF_ALLOWED_EXCLUDES):
+# excluding a public range would route it straight around Tor and leak the
+# real address. Hosts in these ranges (your LAN) see your real address, and
+# traffic to these ranges is not tunnelled.
 TOR_EXCLUDE="${TOR_EXCLUDE:-192.168.0.0/16 172.16.0.0/12 10.0.0.0/8}"
+# Ranges a TOR_EXCLUDE entry is allowed to fall inside: RFC1918, loopback and
+# link-local. Nothing public may ever be excluded.
+ANONSURF_ALLOWED_EXCLUDES="${ANONSURF_ALLOWED_EXCLUDES:-10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 127.0.0.0/8 169.254.0.0/16}"
 LOOPBACK="127.0.0.0/8"
 MULTICAST="224.0.0.0/4"
 LIMITED_BROADCAST="255.255.255.255/32"
@@ -100,6 +109,12 @@ RESOLV_CONF_BAK="${RESOLV_CONF}.anonsurf.bak"
 ANONSURF_KILL_APPS="${ANONSURF_KILL_APPS:-1}"
 # Set to 0 to keep pre-existing connections alive on start (they will bypass Tor).
 ANONSURF_FLUSH_CONNTRACK="${ANONSURF_FLUSH_CONNTRACK:-1}"
+# Forwarded traffic (containers, VMs, other routed hosts) is handled by the
+# FORWARD chain, not OUTPUT, so the OUTPUT rules never see it and it would
+# leave with its real address while anonsurf claims everything is under Tor.
+# Default: fail closed and reject it. Set to 0 to allow forwarding again, in
+# which case containers and VMs will NOT be anonymised.
+ANONSURF_BLOCK_FORWARD="${ANONSURF_BLOCK_FORWARD:-1}"
 
 DANGEROUS_APPS="chrome chromium firefox iceweasel icedove thunderbird dropbox skype
 xchat transmission deluge pidgin telegram-desktop"
@@ -421,6 +436,80 @@ enable_ipv6() {
 }
 
 # ---------------------------------------------------------------------------
+# LAN exemption validation
+# ---------------------------------------------------------------------------
+# Convert a dotted-quad into a 32-bit integer, or fail on a malformed address.
+_ip2int() {
+	local IFS=. o n=0
+	set -f
+	# shellcheck disable=SC2086 # deliberate split of the dotted-quad on IFS=.
+	set -- $1
+	set +f
+	[ "$#" -eq 4 ] || return 1
+	for o in "$@"; do
+		case "$o" in ''|*[!0-9]*) return 1 ;; esac
+		[ "$o" -le 255 ] 2>/dev/null || return 1
+		n=$(((n << 8) + o))
+	done
+	echo "$n"
+}
+
+# True if "$1" is a well-formed IPv4 address or CIDR.
+cidr_valid() {
+	local pfx
+	case "$1" in
+	*/*/*) return 1 ;;
+	*/*) pfx="${1#*/}" ;;
+	*) pfx=32 ;;
+	esac
+	case "$pfx" in '' | *[!0-9]*) return 1 ;; esac
+	[ "$pfx" -ge 0 ] && [ "$pfx" -le 32 ] || return 1
+	_ip2int "${1%/*}" >/dev/null
+}
+
+# True if the CIDR "$1" is fully contained in the CIDR "$2".
+cidr_in() {
+	local inner="$1" outer="$2" ipfx opfx iint oint mask
+	case "$inner" in */*) ipfx="${inner#*/}" ;; *) ipfx=32 ;; esac
+	opfx="${outer#*/}"
+	iint=$(_ip2int "${inner%/*}") || return 2
+	oint=$(_ip2int "${outer%/*}") || return 2
+	[ "$ipfx" -ge "$opfx" ] || return 1
+	if [ "$opfx" -eq 0 ]; then
+		mask=0
+	else
+		mask=$(((0xFFFFFFFF << (32 - opfx)) & 0xFFFFFFFF))
+	fi
+	[ $((iint & mask)) -eq $((oint & mask)) ]
+}
+
+# Refuse to start if any TOR_EXCLUDE entry is malformed or reaches outside the
+# private/loopback/link-local ranges. A public entry there would silently route
+# that destination around Tor.
+validate_tor_exclude() {
+	local net allowed ok
+	for net in $TOR_EXCLUDE; do
+		if ! cidr_valid "$net"; then
+			error "TOR_EXCLUDE entry '$net' is not a valid IPv4 address or CIDR."
+			return 1
+		fi
+		ok=0
+		for allowed in $ANONSURF_ALLOWED_EXCLUDES; do
+			if cidr_in "$net" "$allowed"; then
+				ok=1
+				break
+			fi
+		done
+		if [ "$ok" -ne 1 ]; then
+			error "TOR_EXCLUDE entry '$net' is outside the private/loopback/link-local ranges."
+			error "Excluding a public range routes it around Tor and leaks your address. Refusing to start."
+			return 1
+		fi
+	done
+	return 0
+}
+
+# ---------------------------------------------------------------------------
 # firewall
 # ---------------------------------------------------------------------------
 require_iptables() {
@@ -431,18 +520,19 @@ require_iptables() {
 	return 0
 }
 
-# Create (or reset) the chain and hook it into the built-in one exactly once.
+# Create (or reset) the chain and hook it into the given built-in chain
+# (OUTPUT by default) exactly once.
 chain_prepare() {
-	local table="$1" chain="$2"
+	local table="$1" chain="$2" hook="${3:-OUTPUT}"
 	iptables -t "$table" -N "$chain" 2>/dev/null || iptables -t "$table" -F "$chain" || return 1
-	if ! iptables -t "$table" -C OUTPUT -j "$chain" 2>/dev/null; then
-		iptables -t "$table" -I OUTPUT 1 -j "$chain" || return 1
+	if ! iptables -t "$table" -C "$hook" -j "$chain" 2>/dev/null; then
+		iptables -t "$table" -I "$hook" 1 -j "$chain" || return 1
 	fi
 }
 
 chain_destroy() {
-	local table="$1" chain="$2"
-	iptables -t "$table" -D OUTPUT -j "$chain" 2>/dev/null
+	local table="$1" chain="$2" hook="${3:-OUTPUT}"
+	iptables -t "$table" -D "$hook" -j "$chain" 2>/dev/null
 	iptables -t "$table" -F "$chain" 2>/dev/null
 	iptables -t "$table" -X "$chain" 2>/dev/null
 	return 0
@@ -479,6 +569,18 @@ firewall_start() {
 	done
 	iptables -A "$OUT_CHAIN" -m owner --uid-owner "$TOR_UID" -j ACCEPT
 	iptables -A "$OUT_CHAIN" -j REJECT --reject-with icmp-port-unreachable
+
+	# forward: containers, VMs and other routed hosts pass through FORWARD, not
+	# OUTPUT, so the redirect above never sees them. Rather than leak their real
+	# address while claiming the whole system is under Tor, fail closed.
+	if [ "$ANONSURF_BLOCK_FORWARD" = "1" ]; then
+		chain_prepare filter "$FWD_CHAIN" FORWARD || return 1
+		iptables -A "$FWD_CHAIN" -j REJECT --reject-with icmp-port-unreachable
+		info "Forwarded traffic is blocked; containers and VMs are cut off, not anonymised"
+	else
+		chain_destroy filter "$FWD_CHAIN" FORWARD
+		warn "ANONSURF_BLOCK_FORWARD=0: forwarded traffic (containers, VMs) is NOT anonymised"
+	fi
 
 	if ! firewall_verify; then
 		error "The firewall rules were not installed completely; rolling back"
@@ -529,13 +631,21 @@ firewall_verify() {
 		rc=1
 		;;
 	esac
+	if [ "$ANONSURF_BLOCK_FORWARD" = "1" ]; then
+		if ! iptables -C FORWARD -j "$FWD_CHAIN" 2>/dev/null ||
+			! iptables -S "$FWD_CHAIN" 2>/dev/null | grep -q 'REJECT'; then
+			error "$FWD_CHAIN is not rejecting forwarded traffic"
+			rc=1
+		fi
+	fi
 	return "$rc"
 }
 
 firewall_stop() {
 	chain_destroy nat "$NAT_CHAIN"
 	chain_destroy filter "$OUT_CHAIN"
-	info "Removed the $NAT_CHAIN and $OUT_CHAIN chains"
+	chain_destroy filter "$FWD_CHAIN" FORWARD
+	info "Removed the $NAT_CHAIN, $OUT_CHAIN and $FWD_CHAIN chains"
 	return 0
 }
 
@@ -589,6 +699,7 @@ start() {
 	require_root
 	require_iptables || exit 1
 	require_tor_uid || exit 1
+	validate_tor_exclude || exit 1
 	init
 	step "Starting anonymous mode"
 	disable_ipv6 || exit 1

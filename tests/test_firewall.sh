@@ -161,6 +161,12 @@ else
 	ok "no UDP is ever sent to the TransPort"
 fi
 
+# Forwarded traffic (containers, VMs) must fail closed by default.
+expect "FORWARD jumps into the anonsurf forward chain" 1 \
+	"$(iptables -S FORWARD | grep -c -- "-j $FWD_CHAIN")"
+expect_match "forwarded traffic is rejected, not leaked" \
+	"iptables -S $FWD_CHAIN" "-A $FWD_CHAIN -j REJECT"
+
 # start twice must not duplicate the jumps
 firewall_start >/dev/null
 expect "nat OUTPUT jump is present exactly once" 1 \
@@ -250,9 +256,29 @@ expect "unrelated filter rule survived stop" 1 \
 	"$(iptables -S OUTPUT | grep -c -- "-d 203.0.113.1/32 -j ACCEPT")"
 expect "unrelated nat rule survived stop" 1 \
 	"$(iptables -t nat -S OUTPUT | grep -c -- "-d 203.0.113.2/32 -j RETURN")"
+if iptables -S "$FWD_CHAIN" >/dev/null 2>&1; then
+	no "filter chain $FWD_CHAIN still exists after stop"
+else
+	ok "filter chain $FWD_CHAIN removed"
+fi
+expect "no FORWARD jump left" 0 \
+	"$(iptables -S FORWARD | grep -c -- "$FWD_CHAIN")"
 
 firewall_stop >/dev/null 2>&1
 ok "firewall_stop is idempotent"
+
+# ------------------------------------------------- LAN exemption validation
+TOR_EXCLUDE="192.168.0.0/16 10.0.0.0/8 172.16.0.0/12 127.0.0.0/8" \
+	validate_tor_exclude >/dev/null 2>&1 &&
+	ok "validate_tor_exclude accepts private ranges" ||
+	no "validate_tor_exclude rejected a private range"
+for bad in "8.8.8.8/32" "0.0.0.0/0" "172.16.0.0/11" "1.2.3.0/24" "nonsense"; do
+	if TOR_EXCLUDE="192.168.0.0/16 $bad" validate_tor_exclude >/dev/null 2>&1; then
+		no "validate_tor_exclude accepted the public/invalid entry '$bad'"
+	else
+		ok "validate_tor_exclude refuses '$bad'"
+	fi
+done
 
 echo
 if [ "$failures" -eq 0 ]; then

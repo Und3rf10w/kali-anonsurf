@@ -1,0 +1,39 @@
+# Overrides for anonsurf, sourced by /etc/init.d/anonsurf on start.
+# Everything is commented out; uncomment and edit what you need. The values
+# shown are the built-in defaults.
+
+# UID Tor runs as. Change it if `ps -eo user,comm | grep tor` shows another user.
+#TOR_UID=debian-tor
+
+# Tor ports.
+#TOR_TRANS_PORT=9040
+#TOR_DNS_PORT=53
+#TOR_SOCKS_PORT=9050
+
+# Tor control socket and cookie, used by `change` and `status`.
+#TOR_CONTROL_SOCKET=/run/tor/control
+#TOR_CONTROL_COOKIE=/run/tor/control.authcookie
+
+# systemd unit started and queried by the script.
+#TOR_UNIT=tor@default.service
+
+# Destinations that are never routed through Tor (your LAN). These hosts see
+# your real address. Every entry MUST be inside a private, loopback or
+# link-local range (see ANONSURF_ALLOWED_EXCLUDES) or the tunnel refuses to
+# start: excluding a public range would route it around Tor and leak you.
+#TOR_EXCLUDE="192.168.0.0/16 172.16.0.0/12 10.0.0.0/8"
+
+# Ranges a TOR_EXCLUDE entry is allowed to fall inside. Never add a public range.
+#ANONSURF_ALLOWED_EXCLUDES="10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 127.0.0.0/8 169.254.0.0/16"
+
+# Set to 0 to leave applications and caches alone when the tunnel is toggled.
+#ANONSURF_KILL_APPS=1
+
+# Set to 0 to keep pre-existing connections alive on start (they bypass Tor).
+#ANONSURF_FLUSH_CONNTRACK=1
+
+# Forwarded traffic (containers, VMs, routed hosts) is rejected by default,
+# because it passes through FORWARD and is NOT covered by the transparent
+# proxy. Set to 0 to allow forwarding again; containers and VMs will then NOT
+# be anonymised.
+#ANONSURF_BLOCK_FORWARD=1

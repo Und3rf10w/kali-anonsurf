@@ -1,2 +1,2 @@
-#!/bin/bash
-/etc/init.d/pandora $1
+#!/bin/sh
+exec /etc/init.d/pandora "$@"

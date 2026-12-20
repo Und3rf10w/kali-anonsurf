@@ -47,11 +47,26 @@ def main():
     # Tell the launcher the socket is ready.
     sys.stdout.write("ready\n")
     sys.stdout.flush()
-    srv.settimeout(10)
+    # Serve connections one after another until killed, so a caller that opens
+    # several control connections (as 'status' does) is handled. An idle
+    # timeout keeps an orphaned mock from lingering.
+    srv.settimeout(20)
     try:
-        conn, _ = srv.accept()
-    except socket.timeout:
-        return 1
+        while True:
+            try:
+                conn, _ = srv.accept()
+            except socket.timeout:
+                return 0
+            serve_connection(conn, fail_auth, reject_signal, getinfo)
+    finally:
+        try:
+            os.unlink(sock_path)
+        except OSError:
+            pass
+    return 0
+
+
+def serve_connection(conn, fail_auth, reject_signal, getinfo):
     conn.settimeout(10)
     buf = b""
     try:
@@ -68,21 +83,16 @@ def main():
                     conn.sendall(reply)
                 # Real Tor drops the connection after a failed AUTHENTICATE.
                 if fail_auth and text.upper().startswith("AUTHENTICATE"):
-                    conn.close()
-                    return 0
+                    return
                 if text.upper().startswith("QUIT"):
-                    conn.close()
-                    return 0
+                    return
+    except OSError:
+        pass
     finally:
         try:
             conn.close()
         except OSError:
             pass
-        try:
-            os.unlink(sock_path)
-        except OSError:
-            pass
-    return 0
 
 
 def handle(line, fail_auth, reject_signal, getinfo):

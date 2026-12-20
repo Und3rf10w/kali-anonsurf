@@ -736,8 +736,43 @@ change() {
 	return 1
 }
 
+# Ask Tor over the control socket for a single status key, echoing the value.
+tor_get_info() { # key
+	local reply
+	reply=$(tor_control_command "GETINFO $1") || return 1
+	printf '%s\n' "$reply" | sed -n "s|^250[- ]$1=||p" | head -1
+}
+
+# One bounded end-to-end check: a request made through the transparent proxy
+# must come out of a Tor exit. Never hangs (curl --max-time), and returns
+# non-zero when offline or when the exit is not Tor.
+status_check_exit() {
+	local out
+	out=$(curl -fsS --max-time 8 https://check.torproject.org/api/ip 2>/dev/null)
+	if [ -z "$out" ]; then
+		warn "End-to-end check skipped: no network or the check service is unreachable"
+		return 1
+	fi
+	case "$out" in
+	*'"IsTor":true'*)
+		info "End-to-end: the egress is a Tor exit node"
+		return 0
+		;;
+	*'"IsTor":false'*)
+		error "End-to-end: traffic is NOT exiting through Tor"
+		return 1
+		;;
+	*)
+		warn "End-to-end: unexpected reply from the check service: $out"
+		return 1
+		;;
+	esac
+}
+
 status() {
-	local backend
+	local rc=0 backend established bootstrap
+
+	# ---- state -------------------------------------------------------------
 	step "Tor"
 	systemctl --no-pager --lines=0 status "$TOR_UNIT" 2>/dev/null ||
 		echo " $RED*$BLUE $TOR_UNIT is not active$RESETCOLOR"
@@ -754,9 +789,64 @@ status() {
 		echo " $RED*$BLUE filter chain $OUT_CHAIN is absent"
 	fi
 	echo
+	step "Forwarded traffic (containers / VMs)"
+	if iptables -C FORWARD -j "$FWD_CHAIN" 2>/dev/null &&
+		iptables -S "$FWD_CHAIN" 2>/dev/null | grep -q 'REJECT'; then
+		info "blocked: forwarded traffic is rejected (containers/VMs are cut off, not routed through Tor)"
+	else
+		warn "not blocked: forwarded traffic would bypass Tor"
+	fi
+	echo
 	backend=$(dns_backend)
 	step "DNS backend: $backend"
 	echo
+
+	# ---- verification ------------------------------------------------------
+	step "Verification"
+
+	# The tunnel is only active if OUTPUT actually jumps into the nat chain
+	# and the final TCP redirect is present.
+	if iptables -t nat -C OUTPUT -j "$NAT_CHAIN" 2>/dev/null; then
+		info "nat OUTPUT jumps into $NAT_CHAIN"
+	else
+		error "nat OUTPUT does not jump into $NAT_CHAIN: the tunnel is not active"
+		rc=1
+	fi
+	if iptables -t nat -C "$NAT_CHAIN" -p tcp -j REDIRECT --to-ports "$TOR_TRANS_PORT" 2>/dev/null; then
+		info "TCP is redirected to the Tor TransPort ($TOR_TRANS_PORT)"
+	else
+		error "the TCP redirect rule is missing from $NAT_CHAIN"
+		rc=1
+	fi
+	if [ "$ANONSURF_BLOCK_FORWARD" = "1" ] && iptables -t nat -C OUTPUT -j "$NAT_CHAIN" 2>/dev/null; then
+		if ! iptables -C FORWARD -j "$FWD_CHAIN" 2>/dev/null; then
+			error "forwarded traffic is not blocked while the tunnel is up"
+			rc=1
+		fi
+	fi
+
+	# Tor's own view of its circuits, over the control socket.
+	established=$(tor_get_info status/circuit-established)
+	if [ "$established" = "1" ]; then
+		info "Tor reports an established circuit"
+	elif [ -n "$established" ]; then
+		bootstrap=$(tor_get_info status/bootstrap-phase)
+		warn "Tor has no established circuit yet (circuit-established=$established)"
+		[ -n "$bootstrap" ] && info "bootstrap: $bootstrap"
+		rc=1
+	else
+		warn "Could not query the Tor control socket ($TOR_CONTROL_SOCKET); skipping Tor's own view"
+	fi
+
+	# End-to-end, only worth attempting once the rules are in place.
+	if iptables -t nat -C OUTPUT -j "$NAT_CHAIN" 2>/dev/null; then
+		status_check_exit || rc=1
+	else
+		warn "Skipping the end-to-end check: the tunnel is not active"
+		rc=1
+	fi
+	echo
+	return "$rc"
 }
 
 ip_cmd() {

@@ -218,6 +218,12 @@ if start_mock --getinfo status/circuit-established=1; then
 	else
 		no "GETINFO path: rc=$rc reply=$reply"
 	fi
+	val=$(tor_get_info status/circuit-established)
+	if [ "$val" = "1" ]; then
+		ok "tor_get_info extracts the value 'status' checks"
+	else
+		no "tor_get_info returned '$val'"
+	fi
 else
 	no "GETINFO path: the mock did not start"
 fi

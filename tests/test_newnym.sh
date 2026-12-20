@@ -39,6 +39,7 @@ fi
 
 TMP=$(mktemp -d)
 MOCK_PID=""
+# shellcheck disable=SC2317  # invoked via the EXIT trap below
 cleanup() {
 	[ -n "$MOCK_PID" ] && kill "$MOCK_PID" 2>/dev/null
 	rm -rf "$TMP"

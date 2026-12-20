@@ -53,12 +53,6 @@ fi
 iptables -F anonsurf-uidprobe 2>/dev/null
 iptables -X anonsurf-uidprobe 2>/dev/null
 
-# Index (1-based) of the first rule of a chain matching a pattern. Only -A
-# lines are counted, so the index matches the rule order in -L output.
-rule_index() {
-	iptables -t "$1" -S "$2" | grep '^-A' | grep -nE -- "$3" | head -1 | cut -d: -f1
-}
-
 # Packet counter of the first rule of a chain whose text contains a pattern.
 # iptables-save -c prints every counter inline and never wraps a rule over two
 # lines, which iptables -L does as soon as a rule gets long.
@@ -268,10 +262,12 @@ firewall_stop >/dev/null 2>&1
 ok "firewall_stop is idempotent"
 
 # ------------------------------------------------- LAN exemption validation
-TOR_EXCLUDE="192.168.0.0/16 10.0.0.0/8 172.16.0.0/12 127.0.0.0/8" \
-	validate_tor_exclude >/dev/null 2>&1 &&
-	ok "validate_tor_exclude accepts private ranges" ||
+if TOR_EXCLUDE="192.168.0.0/16 10.0.0.0/8 172.16.0.0/12 127.0.0.0/8" \
+	validate_tor_exclude >/dev/null 2>&1; then
+	ok "validate_tor_exclude accepts private ranges"
+else
 	no "validate_tor_exclude rejected a private range"
+fi
 for bad in "8.8.8.8/32" "0.0.0.0/0" "172.16.0.0/11" "1.2.3.0/24" "nonsense"; do
 	if TOR_EXCLUDE="192.168.0.0/16 $bad" validate_tor_exclude >/dev/null 2>&1; then
 		no "validate_tor_exclude accepted the public/invalid entry '$bad'"

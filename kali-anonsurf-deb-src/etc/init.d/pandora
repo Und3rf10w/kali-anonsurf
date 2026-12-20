@@ -16,8 +16,6 @@
 #                      GNU/GPL v3
 #
 
-GREEN='\033[1;92m'
-BLUE='\033[1;94m'
 RED='\033[1;91m'
 RESETCOLOR='\033[1;00m'
 

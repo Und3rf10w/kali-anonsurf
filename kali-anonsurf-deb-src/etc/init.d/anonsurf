@@ -49,6 +49,7 @@
 # ---------------------------------------------------------------------------
 # configuration (override in /etc/default/anonsurf)
 # ---------------------------------------------------------------------------
+# shellcheck source=/dev/null  # optional admin overrides, absent by default
 [ -r /etc/default/anonsurf ] && . /etc/default/anonsurf
 
 export BLUE='\033[1;94m'
@@ -125,7 +126,7 @@ xchat transmission deluge pidgin telegram-desktop"
 info()  { echo -e " $GREEN*$BLUE $*$RESETCOLOR"; }
 warn()  { echo -e " $YELLOW!$BLUE $*$RESETCOLOR" >&2; }
 error() { echo -e " $RED!$BLUE $*$RESETCOLOR" >&2; }
-step()  { echo -e "\n$GREEN[$BLUE i$GREEN ]$BLUE $*$RESETCOLOR"; }
+step()  { echo -e "\n${GREEN}[$BLUE i$GREEN ]$BLUE $*$RESETCOLOR"; }
 
 require_root() {
 	if [ "$(id -u)" -ne 0 ]; then
@@ -168,8 +169,8 @@ tor_start() {
 	if command -v systemctl >/dev/null 2>&1; then
 		systemctl start "$TOR_UNIT" >/dev/null 2>&1
 	fi
-	local i
-	for i in $(seq 1 30); do
+	local _
+	for _ in $(seq 1 30); do
 		tor_running && return 0
 		sleep 1
 	done
@@ -711,7 +712,7 @@ start() {
 		exit 1
 	}
 	conntrack_flush
-	echo -e "$GREEN[$BLUE i$GREEN ]$BLUE You are under AnonSurf tunnel$RESETCOLOR\n"
+	echo -e "${GREEN}[$BLUE i$GREEN ]$BLUE You are under AnonSurf tunnel$RESETCOLOR\n"
 }
 
 stop() {
@@ -894,7 +895,7 @@ usage() {
 	echo -e "
 Parrot AnonSurf Module
 	Usage:
-	$RED┌──[$GREEN$USER$YELLOW@$BLUE`hostname`$RED]─[$GREEN$PWD$RED]
+	$RED┌──[$GREEN$USER$YELLOW@$BLUE$(hostname)$RED]─[$GREEN$PWD$RED]
 	$RED└──╼ \$$GREEN"" anonsurf $RED{$GREEN""start$RED|$GREEN""stop$RED|$GREEN""restart$RED|$GREEN""change$RED""$RED|$GREEN""status$RED""}
 
 	$RED start$BLUE -$GREEN Start system-wide anonymous

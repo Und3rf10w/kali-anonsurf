@@ -69,6 +69,14 @@ TOR_CONTROL_COOKIE="${TOR_CONTROL_COOKIE:-/run/tor/control.authcookie}"
 # systemd unit started and queried by this script.
 TOR_UNIT="${TOR_UNIT:-tor@default.service}"
 
+# NEWNYM ("change") rate limiting. Tor accepts at most one NEWNYM every 10s and
+# silently ignores the rest while still replying "250 OK", so the caller cannot
+# tell from the reply that the rotation did not happen. The interval is tracked
+# locally in a stamp file instead. ANONSURF_STATE_DIR is overridable for tests.
+ANONSURF_STATE_DIR="${ANONSURF_STATE_DIR:-/run/anonsurf}"
+NEWNYM_STAMP="${NEWNYM_STAMP:-$ANONSURF_STATE_DIR/newnym.stamp}"
+NEWNYM_MIN_INTERVAL="${NEWNYM_MIN_INTERVAL:-10}"
+
 # Chains owned by anonsurf. Nothing outside these chains is modified.
 NAT_CHAIN="ANONSURF_NAT"
 OUT_CHAIN="ANONSURF_OUT"
@@ -163,32 +171,127 @@ tor_stop() {
 	return 0
 }
 
+# Name of the tool used to talk to the Tor control socket, or non-zero if none
+# is available. socat is the documented dependency; a -U capable netcat
+# (netcat-openbsd or nmap's ncat) is accepted as a fallback.
+tor_control_tool() {
+	if command -v socat >/dev/null 2>&1; then
+		echo socat
+	elif command -v ncat >/dev/null 2>&1; then
+		echo ncat
+	elif command -v nc >/dev/null 2>&1; then
+		echo nc
+	else
+		return 1
+	fi
+}
+
+# Pipe the control commands on stdin to the Tor control socket and echo Tor's
+# replies on stdout, so the caller can inspect them. A short idle timeout keeps
+# it from hanging if Tor never closes the connection.
+tor_control_send() {
+	case "$(tor_control_tool)" in
+	socat) socat -t 5 - "UNIX-CONNECT:$TOR_CONTROL_SOCKET" 2>/dev/null ;;
+	ncat)  ncat -U "$TOR_CONTROL_SOCKET" 2>/dev/null ;;
+	nc)    nc -U -q 2 "$TOR_CONTROL_SOCKET" 2>/dev/null ;;
+	*)     return 127 ;;
+	esac
+}
+
+# Open the control socket, authenticate with the cookie, run a single command
+# and echo the trimmed reply. Returns non-zero when the socket cannot be used
+# or authentication fails.
+tor_control_command() {
+	local command="$1" cookie reply auth_line
+	[ -S "$TOR_CONTROL_SOCKET" ] || return 1
+	[ -r "$TOR_CONTROL_COOKIE" ] || return 1
+	tor_control_tool >/dev/null 2>&1 || return 1
+	cookie=$(od -An -tx1 -v "$TOR_CONTROL_COOKIE" 2>/dev/null | tr -d ' \n')
+	[ -n "$cookie" ] || return 1
+	reply=$(printf 'AUTHENTICATE "%s"\r\n%s\r\nQUIT\r\n' "$cookie" "$command" | tor_control_send)
+	unset cookie
+	reply=$(printf '%s' "$reply" | tr -d '\r')
+	[ -n "$reply" ] || return 1
+	auth_line=$(printf '%s\n' "$reply" | sed -n '1p')
+	case "$auth_line" in
+	250*) ;;
+	*) return 1 ;;
+	esac
+	printf '%s\n' "$reply"
+	return 0
+}
+
 # NEWNYM asks Tor for fresh circuits. SIGHUP does not: it only re-reads the
 # configuration, and Tor keeps reusing circuits for up to MaxCircuitDirtiness.
+# The reply is parsed (a failed AUTHENTICATE answers 515, a rejected SIGNAL 5xx;
+# only "250 OK" means the request was accepted) and the 10s rate limit is
+# enforced locally, because Tor reports an ignored NEWNYM as 250 OK too.
 tor_newnym() {
-	local cookie
+	local cookie reply auth_line signal_line now last elapsed remaining
+
+	now=$(date +%s)
+	if [ -f "$NEWNYM_STAMP" ]; then
+		last=$(cat "$NEWNYM_STAMP" 2>/dev/null)
+		case "$last" in
+		''|*[!0-9]*) last=0 ;;
+		esac
+		elapsed=$((now - last))
+		if [ "$elapsed" -ge 0 ] && [ "$elapsed" -lt "$NEWNYM_MIN_INTERVAL" ]; then
+			remaining=$((NEWNYM_MIN_INTERVAL - elapsed))
+			error "Tor accepts one NEWNYM per ${NEWNYM_MIN_INTERVAL}s; ${remaining}s left."
+			error "Tor would silently ignore this request, so it was not sent."
+			return 3
+		fi
+	fi
+
 	if [ ! -S "$TOR_CONTROL_SOCKET" ]; then
 		error "Tor control socket $TOR_CONTROL_SOCKET not found."
 		error "Set ControlSocket or ControlPort in the Tor configuration."
 		return 1
 	fi
-	if ! command -v socat >/dev/null 2>&1; then
-		error "socat is required to signal NEWNYM; install the socat package."
+	if ! tor_control_tool >/dev/null 2>&1; then
+		error "socat (or a -U capable netcat) is required to signal NEWNYM."
 		return 1
 	fi
 	if [ ! -r "$TOR_CONTROL_COOKIE" ]; then
 		error "Tor cookie $TOR_CONTROL_COOKIE is not readable; run as root."
 		return 1
 	fi
-	cookie=$(od -An -tx1 -v "$TOR_CONTROL_COOKIE" | tr -d ' \n')
-	printf 'AUTHENTICATE "%s"\r\nSIGNAL NEWNYM\r\nQUIT\r\n' "$cookie" \
-		| socat -t 5 - "UNIX-CONNECT:$TOR_CONTROL_SOCKET" >/dev/null 2>&1
-	local rc=$?
-	unset cookie
-	if [ $rc -ne 0 ]; then
-		error "Failed to signal NEWNYM on $TOR_CONTROL_SOCKET"
+
+	cookie=$(od -An -tx1 -v "$TOR_CONTROL_COOKIE" 2>/dev/null | tr -d ' \n')
+	if [ -z "$cookie" ]; then
+		error "Could not read the Tor control cookie $TOR_CONTROL_COOKIE."
 		return 1
 	fi
+	reply=$(printf 'AUTHENTICATE "%s"\r\nSIGNAL NEWNYM\r\nQUIT\r\n' "$cookie" | tor_control_send)
+	unset cookie
+	reply=$(printf '%s' "$reply" | tr -d '\r')
+
+	if [ -z "$reply" ]; then
+		error "No reply from the Tor control socket $TOR_CONTROL_SOCKET (connection refused?)."
+		return 1
+	fi
+
+	# First reply line answers AUTHENTICATE, the second answers SIGNAL NEWNYM.
+	auth_line=$(printf '%s\n' "$reply" | sed -n '1p')
+	signal_line=$(printf '%s\n' "$reply" | sed -n '2p')
+	case "$auth_line" in
+	250*) ;;
+	*)
+		error "Tor rejected the control authentication: ${auth_line:-<no reply>}"
+		return 1
+		;;
+	esac
+	case "$signal_line" in
+	250*) ;;
+	*)
+		error "Tor rejected NEWNYM: ${signal_line:-<no reply>}"
+		return 1
+		;;
+	esac
+
+	mkdir -p "$(dirname "$NEWNYM_STAMP")" 2>/dev/null
+	printf '%s\n' "$now" > "$NEWNYM_STAMP" 2>/dev/null
 	return 0
 }
 
@@ -515,8 +618,11 @@ stop() {
 change() {
 	require_root
 	if tor_newnym; then
-		echo -e " $GREEN*$BLUE Tor was asked for new circuits (NEWNYM)$RESETCOLOR\n"
+		echo -e " $GREEN*$BLUE Tor accepted the request for new circuits (NEWNYM)$RESETCOLOR\n"
+		return 0
 	fi
+	# No rotation happened: rate-limited, control port unreachable or refused.
+	return 1
 }
 
 status() {
@@ -595,7 +701,8 @@ Parrot AnonSurf Module
 	$RED stop$BLUE -$GREEN Reset original iptables settings
 		  and return to clear navigation
 	$RED restart$BLUE -$GREEN Combines \"stop\" and \"start\" options
-	$RED change$BLUE -$GREEN Changes identity asking Tor for new circuits
+	$RED change$BLUE -$GREEN Ask Tor for new circuits (NEWNYM). Tor rate-limits
+		  this to once every 10s; a quicker call is refused.
 	$RED status$BLUE -$GREEN Check if AnonSurf is working properly
 	$RED myip$BLUE -$GREEN Show your current IP address $RED(RISKY)$RESETCOLOR
 	----[ I2P related features ]----
@@ -610,32 +717,33 @@ $RESETCOLOR" >&2
 
 # Allow the functions above to be sourced by tests.
 if [ "${BASH_SOURCE[0]}" = "$0" ]; then
+	rc=0
 	case "$1" in
 		start)
-			start
+			start || rc=$?
 			;;
 		stop)
-			stop
+			stop || rc=$?
 			;;
 		change)
-			change
+			change || rc=$?
 			;;
 		status)
-			status
+			status || rc=$?
 			;;
 		myip|ip)
-			ip_cmd
+			ip_cmd || rc=$?
 			;;
 		starti2p)
-			starti2p
+			starti2p || rc=$?
 			;;
 		stopi2p)
-			stopi2p
+			stopi2p || rc=$?
 			;;
 		restart)
 			"$0" stop
 			sleep 1
-			"$0" start
+			"$0" start || rc=$?
 			;;
 		*)
 			usage
@@ -643,5 +751,5 @@ if [ "${BASH_SOURCE[0]}" = "$0" ]; then
 			;;
 	esac
 	echo -e "$RESETCOLOR"
-	exit 0
+	exit "$rc"
 fi

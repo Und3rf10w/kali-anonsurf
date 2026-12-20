@@ -1,1 +1,4 @@
-/etc/init.d/anonsurf $1
+#!/bin/sh
+# Thin wrapper: forward every argument to the init script and preserve its
+# exit status (so, for example, a refused 'anonsurf change' stays non-zero).
+exec /etc/init.d/anonsurf "$@"
